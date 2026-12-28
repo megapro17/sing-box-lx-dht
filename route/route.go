@@ -47,6 +47,10 @@ var defaultPacketSniffers = []sniff.PacketSniffer{
 	sniff.OpenVPN,
 	sniff.IKE,
 	sniff.SIP,
+	// DHT starts with 'd' (0x64); uTP requires the low nibble 1 (0x64 & 0xf == 4)
+	// and UDPTracker the 8-byte magic, so neither claims it. Keep it before UTP
+	// next to the other strong-shape sniffers (SPEC 212).
+	sniff.DHT,
 	// lx:end sniff-lx
 	sniff.UTP,
 	sniff.UDPTracker,
