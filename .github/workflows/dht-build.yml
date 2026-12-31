@@ -418,3 +418,5 @@ jobs:
             --title "sing-box-lx ${TAG#dht-} + DHT sniffer (SPEC 212)" \
             --notes "Core binaries built from branch lx-1.15 with the Mainline DHT KRPC packet sniffer (SPEC 212). Base: Leadaxe/sing-box-lx 87615c3fa90d91c05d42a6517e951716daa5dbb2 plus the five DHT commits." \
             --target "$GITHUB_SHA"
+
+# touch: register workflow
