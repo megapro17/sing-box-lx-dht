@@ -241,7 +241,9 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: dist-${{ matrix.asset }}
-          path: dist/*
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
           if-no-files-found: error
 
   # ---- Windows core binaries (purego naive loader + libcronet.dll) --------
@@ -311,7 +313,9 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: dist-${{ matrix.asset }}
-          path: dist/*
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
           if-no-files-found: error
 
   # ---- Darwin core binaries (CGO + static libcronet.a) ---------------------
@@ -389,7 +393,9 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: dist-darwin-${{ matrix.arch }}
-          path: dist/*
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
           if-no-files-found: error
 
   # ---- GitHub Release for tags named dht-v* --------------------------------
@@ -403,6 +409,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: dist-*
           path: dist
           merge-multiple: true
       - name: List assets
@@ -419,4 +426,3 @@ jobs:
             --notes "Core binaries built from branch lx-1.15 with the Mainline DHT KRPC packet sniffer (SPEC 212). Base: Leadaxe/sing-box-lx 87615c3fa90d91c05d42a6517e951716daa5dbb2 plus the five DHT commits." \
             --target "$GITHUB_SHA"
 
-# touch: register workflow
