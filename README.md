@@ -2,6 +2,8 @@
 
 # sing-box-lx — sing-box with additional protocols and features
 
+> This repository is the `sing-box-lx` fork with the **Mainline DHT KRPC sniffer** (SPEC 212) and its own core-binary CI — see [DHT-BUILD.md](DHT-BUILD.md).
+
 [![Latest release](https://img.shields.io/github/v/release/Leadaxe/sing-box-lx?label=release)](https://github.com/Leadaxe/sing-box-lx/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/Leadaxe/sing-box-lx/total)](https://github.com/Leadaxe/sing-box-lx/releases)
 [![Go toolchain](https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go&logoColor=white)](go.version)

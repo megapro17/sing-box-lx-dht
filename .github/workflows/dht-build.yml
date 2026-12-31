@@ -1,0 +1,420 @@
+# Builds the drop-in sing-box core binaries carrying the Mainline DHT KRPC
+# sniffer (SPEC 212, branch lx-1.15).  Mirrors the core-binary matrix of
+# lx-release.yml without the Android AAR / legacy Win7 / macOS 10.13 / UPX legs.
+#
+# Pushes to lx-1.15 and manual runs upload per-target archives as workflow
+# artifacts.  Pushing a tag named dht-v* also publishes a GitHub Release with
+# the same archives.
+name: dht-build
+
+on:
+  push:
+    branches: [lx-1.15]
+    tags: ['dht-v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version override (default: <upstream.version>-lx.1-dht)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  # ---- Tests + host build (Makefile.lx lx-build) ---------------------------
+  test:
+    name: test (DHT sniffer + host build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Fork submodules
+        run: git submodule update --init --depth 1 submodules/*
+      - name: Go toolchain pin
+        id: go_pin
+        run: echo "version=$(tr -d '[:space:]' < go.version | sed 's/^go//')" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ steps.go_pin.outputs.version }}
+      - name: Resolve version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION="$INPUT_VERSION"
+          if [ -z "$VERSION" ]; then
+            if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+              VERSION="${GITHUB_REF_NAME#dht-}"
+              VERSION="${VERSION#v}"
+            else
+              BASE="$(tr -d '[:space:]' < upstream.version)"
+              VERSION="${BASE}-lx.1-dht"
+            fi
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "resolved version: $VERSION"
+      - name: Unit tests (sniffer + route)
+        run: go test ./common/sniff/ ./route/... -count=1
+      - name: Vet (DHT-touched packages)
+        run: go vet ./common/sniff/ ./route/...
+      - name: Build host binary (Makefile.lx lx-build)
+        run: make -f Makefile.lx lx-build LX_VERSION="${{ steps.ver.outputs.version }}" LX_OUTPUT=sing-box
+      - name: Verify DHT sniffer is present
+        run: |
+          set -xeuo pipefail
+          ./sing-box version
+          cat > "$RUNNER_TEMP/dht-check.json" <<'EOF'
+          {
+            "inbounds": [{"type": "direct", "tag": "in", "listen": "127.0.0.1", "listen_port": 39001, "network": "udp"}],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {
+              "rules": [
+                {"inbound": ["in"], "action": "sniff", "sniffer": ["dht"]},
+                {"protocol": "dht", "outbound": "direct"}
+              ],
+              "final": "direct"
+            }
+          }
+          EOF
+          ./sing-box check -c "$RUNNER_TEMP/dht-check.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: host-linux-amd64
+          path: sing-box
+          if-no-files-found: error
+
+  # ---- Static musl Linux builds for routers --------------------------------
+  # Mirrors build_linux_musl in lx-release.yml: cronet-go + Chromium musl
+  # toolchain, CGO_ENABLED=1, with_purego swapped to with_musl.
+  linux-musl:
+    name: linux-musl/${{ matrix.asset }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64,  asset: linux-amd64 }
+          - { arch: arm64,  asset: linux-arm64 }
+          - { arch: arm,    goarm: "7",        asset: linux-armv7 }
+          - { arch: mipsle, gomips: softfloat, asset: linux-mipsle-softfloat }
+          - { arch: "386",  go386: sse2, asset: linux-386 }
+          - { arch: riscv64, asset: linux-riscv64 }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Fork submodules
+        run: git submodule update --init --depth 1 submodules/*
+      - name: Go toolchain pin
+        id: go_pin
+        run: echo "version=$(tr -d '[:space:]' < go.version | sed 's/^go//')" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ steps.go_pin.outputs.version }}
+      - name: Resolve version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION="$INPUT_VERSION"
+          if [ -z "$VERSION" ]; then
+            if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+              VERSION="${GITHUB_REF_NAME#dht-}"
+              VERSION="${VERSION#v}"
+            else
+              BASE="$(tr -d '[:space:]' < upstream.version)"
+              VERSION="${BASE}-lx.1-dht"
+            fi
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "resolved version: $VERSION"
+
+      - name: Clone cronet-go
+        run: |
+          set -xeuo pipefail
+          CRONET_GO_VERSION="$(cat .github/CRONET_GO_VERSION)"
+          git init ~/cronet-go
+          git -C ~/cronet-go remote add origin https://github.com/sagernet/cronet-go.git
+          git -C ~/cronet-go fetch --depth=1 origin "$CRONET_GO_VERSION"
+          git -C ~/cronet-go checkout FETCH_HEAD
+          git -C ~/cronet-go submodule update --init --recursive --depth=1
+
+      - name: Regenerate Debian keyring
+        run: |
+          set -xeuo pipefail
+          rm -f ~/cronet-go/naiveproxy/src/build/linux/sysroot_scripts/keyring.gpg
+          cd ~/cronet-go
+          n=0; max=4; delay=20
+          until GPG_TTY=/dev/null ./naiveproxy/src/build/linux/sysroot_scripts/generate_keyring.sh; do
+            n=$((n+1))
+            if [ "$n" -ge "$max" ]; then
+              echo "keyring regen failed after $max attempts"; exit 1
+            fi
+            echo "keyring regen attempt $n failed; retrying in ${delay}s"
+            sleep "$delay"; delay=$((delay*2))
+          done
+
+      - name: Cache Chromium toolchain
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/cronet-go/naiveproxy/src/third_party/llvm-build/
+            ~/cronet-go/naiveproxy/src/gn/out/
+            ~/cronet-go/naiveproxy/src/chrome/build/pgo_profiles/
+            ~/cronet-go/naiveproxy/src/out/sysroot-build/
+          key: chromium-toolchain-musl-${{ matrix.arch }}-${{ hashFiles('.github/CRONET_GO_VERSION') }}
+
+      - name: Download Chromium musl toolchain
+        run: |
+          set -xeuo pipefail
+          cd ~/cronet-go
+          n=0; max=5; delay=30
+          until go run ./cmd/build-naive --target=linux/${{ matrix.arch }} --libc=musl download-toolchain; do
+            n=$((n+1))
+            if [ "$n" -ge "$max" ]; then
+              echo "toolchain download failed after $max attempts"; exit 1
+            fi
+            echo "toolchain download attempt $n failed; retrying in ${delay}s"
+            sleep "$delay"; delay=$((delay*2))
+          done
+
+      - name: Set Chromium toolchain environment
+        run: |
+          set -xeuo pipefail
+          cd ~/cronet-go
+          go run ./cmd/build-naive --target=linux/${{ matrix.arch }} --libc=musl env >> "$GITHUB_ENV"
+
+      - name: Build (musl + naive, static)
+        env:
+          CGO_ENABLED: "1"
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+          GOARM: ${{ matrix.goarm }}
+          GOMIPS: ${{ matrix.gomips }}
+          GO386: ${{ matrix.go386 }}
+        run: |
+          set -xeuo pipefail
+          # LX_TAGS is the single source of truth (Makefile.lx). Swap the purego
+          # cronet loader for the static musl one; with_naive_outbound stays.
+          TAGS="$(make -f Makefile.lx -s lx-print-tags)"
+          TAGS="${TAGS/with_purego/with_musl}"
+          mkdir -p dist
+          go build -v -trimpath -tags "$TAGS" \
+            -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=${{ steps.ver.outputs.version }}' -checklinkname=0 -s -w -buildid=" \
+            -o dist/sing-box ./cmd/sing-box
+
+      - name: Verify static (no libdl)
+        run: |
+          set -xeuo pipefail
+          file dist/sing-box > "$RUNNER_TEMP/file.txt"
+          cat "$RUNNER_TEMP/file.txt"
+          grep -q "statically linked" "$RUNNER_TEMP/file.txt"
+          strings -a dist/sing-box > "$RUNNER_TEMP/strings.txt"
+          if grep -qF "libdl.so.2" "$RUNNER_TEMP/strings.txt"; then
+            echo "FAIL: libdl.so.2 reference present — not a static musl build"; exit 1
+          fi
+          echo "OK: statically linked, no libdl.so.2"
+
+      # The runner executes amd64 and 386 natively; the other legs only link.
+      - name: Verify the binary runs (amd64, 386)
+        if: matrix.arch == 'amd64' || matrix.arch == '386'
+        run: |
+          set -xeuo pipefail
+          ./dist/sing-box version
+          ./dist/sing-box check -c lx-test/config/xhttp_reality.json
+
+      - name: Package
+        run: |
+          NAME="sing-box-${{ steps.ver.outputs.version }}-${{ matrix.asset }}"
+          mkdir -p "stage/$NAME"
+          cp dist/sing-box "stage/$NAME/"
+          cp LICENSE LICENSING.md README.md "stage/$NAME/" 2>/dev/null || true
+          tar -C stage -czf "dist/$NAME.tar.gz" "$NAME"
+          (cd dist && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dist-${{ matrix.asset }}
+          path: dist/*
+          if-no-files-found: error
+
+  # ---- Windows core binaries (purego naive loader + libcronet.dll) --------
+  windows:
+    name: windows/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goarch: amd64, asset: windows-amd64, cronet: windows_amd64 }
+          - { goarch: arm64, asset: windows-arm64, cronet: windows_arm64 }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Fork submodules
+        run: git submodule update --init --depth 1 submodules/*
+      - name: Go toolchain pin
+        id: go_pin
+        run: echo "version=$(tr -d '[:space:]' < go.version | sed 's/^go//')" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ steps.go_pin.outputs.version }}
+      - name: Resolve version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION="$INPUT_VERSION"
+          if [ -z "$VERSION" ]; then
+            if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+              VERSION="${GITHUB_REF_NAME#dht-}"
+              VERSION="${VERSION#v}"
+            else
+              BASE="$(tr -d '[:space:]' < upstream.version)"
+              VERSION="${BASE}-lx.1-dht"
+            fi
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "resolved version: $VERSION"
+      - name: Build
+        env:
+          GOOS: windows
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          make -f Makefile.lx lx-build \
+            LX_VERSION="${{ steps.ver.outputs.version }}" \
+            LX_OUTPUT="sing-box.exe"
+      - name: Extract libcronet.dll
+        run: |
+          set -xeuo pipefail
+          LIB_MOD="github.com/sagernet/cronet-go/lib/${{ matrix.cronet }}"
+          LIB_DIR="$(go mod download -json "${LIB_MOD}@$(go list -m -f '{{.Version}}' "$LIB_MOD")" | jq -r .Dir)"
+          install -m 644 "$LIB_DIR/libcronet.dll" libcronet.dll
+      - name: Package
+        run: |
+          NAME="sing-box-${{ steps.ver.outputs.version }}-${{ matrix.asset }}"
+          mkdir -p "stage/$NAME" dist
+          cp sing-box.exe "stage/$NAME/"
+          cp libcronet.dll "stage/$NAME/"
+          cp LICENSE LICENSING.md README.md "stage/$NAME/" 2>/dev/null || true
+          (cd stage && zip -qr "../dist/$NAME.zip" "$NAME")
+          (cd dist && sha256sum "$NAME.zip" > "$NAME.zip.sha256")
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dist-${{ matrix.asset }}
+          path: dist/*
+          if-no-files-found: error
+
+  # ---- Darwin core binaries (CGO + static libcronet.a) ---------------------
+  darwin:
+    name: darwin/${{ matrix.arch }} (cgo naive)
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64 }
+          - { arch: arm64 }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Fork submodules
+        run: git submodule update --init --depth 1 submodules/*
+      - name: Go toolchain pin
+        id: go_pin
+        run: echo "version=$(tr -d '[:space:]' < go.version | sed 's/^go//')" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ steps.go_pin.outputs.version }}
+      - name: Resolve version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION="$INPUT_VERSION"
+          if [ -z "$VERSION" ]; then
+            if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+              VERSION="${GITHUB_REF_NAME#dht-}"
+              VERSION="${VERSION#v}"
+            else
+              BASE="$(tr -d '[:space:]' < upstream.version)"
+              VERSION="${BASE}-lx.1-dht"
+            fi
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "resolved version: $VERSION"
+      - name: Build (cgo + naive, static libcronet)
+        env:
+          CGO_ENABLED: "1"
+          GOOS: darwin
+          GOARCH: ${{ matrix.arch }}
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -xeuo pipefail
+          TAGS="$(make -f Makefile.lx -s lx-print-tags LX_TAGS_DROP=with_purego)"
+          mkdir -p dist
+          go build -v -trimpath -tags "$TAGS" \
+            -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=${{ steps.ver.outputs.version }}' -checklinkname=0 -s -w -buildid=" \
+            -o dist/sing-box ./cmd/sing-box
+      - name: Verify (naive linked in, binary runs)
+        run: |
+          set -xeuo pipefail
+          file dist/sing-box
+          MINOS="$(otool -l dist/sing-box | awk '/LC_BUILD_VERSION/{f=1} f && $1=="minos"{print $2; exit}')"
+          echo "minos=$MINOS"
+          test "$MINOS" = "13.0"
+          ./dist/sing-box version
+          echo '{"outbounds":[{"type":"naive","tag":"naive-out","server":"example.com","server_port":443,"username":"u","password":"p","tls":{"enabled":true}}]}' > "$RUNNER_TEMP/naive-check.json"
+          ./dist/sing-box check -c "$RUNNER_TEMP/naive-check.json"
+      - name: Package
+        run: |
+          NAME="sing-box-${{ steps.ver.outputs.version }}-darwin-${{ matrix.arch }}"
+          mkdir -p "stage/$NAME" dist
+          cp dist/sing-box "stage/$NAME/"
+          cp LICENSE LICENSING.md README.md "stage/$NAME/" 2>/dev/null || true
+          tar -C stage -czf "dist/$NAME.tar.gz" "$NAME"
+          (cd dist && shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dist-darwin-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  # ---- GitHub Release for tags named dht-v* --------------------------------
+  release:
+    name: publish release
+    if: startsWith(github.ref, 'refs/tags/dht-v')
+    needs: [test, linux-musl, windows, darwin]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: List assets
+        run: ls -la dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "sing-box-lx ${TAG#dht-} + DHT sniffer (SPEC 212)" \
+            --notes "Core binaries built from branch lx-1.15 with the Mainline DHT KRPC packet sniffer (SPEC 212). Base: Leadaxe/sing-box-lx 87615c3fa90d91c05d42a6517e951716daa5dbb2 plus the five DHT commits." \
+            --target "$GITHUB_SHA"

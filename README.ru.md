@@ -2,6 +2,8 @@
 
 # sing-box-lx — sing-box с дополнительными протоколами и возможностями
 
+> Этот репозиторий — форк `sing-box-lx` со **сниффером Mainline DHT KRPC** (SPEC 212) и собственной CI сборки ядра — см. [DHT-BUILD.md](DHT-BUILD.md).
+
 [![Последний релиз](https://img.shields.io/github/v/release/Leadaxe/sing-box-lx?label=release)](https://github.com/Leadaxe/sing-box-lx/releases/latest)
 [![Загрузки](https://img.shields.io/github/downloads/Leadaxe/sing-box-lx/total)](https://github.com/Leadaxe/sing-box-lx/releases)
 [![Go-тулчейн](https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go&logoColor=white)](go.version)
